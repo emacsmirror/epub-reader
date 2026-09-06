@@ -49,6 +49,29 @@
              for value = (epub-reader-render-test--element-text child)
              when value return value)))
 
+(ert-deftest epub-reader-render-honors-simple-publisher-text-alignment ()
+  (let* ((publication
+          (epub-reader-publication-open
+           (epub-reader-test-fixture "alignment.epub")))
+         (blocks (epub-reader-render-chapter publication 0)))
+    (unwind-protect
+        (let ((alignments
+               (cl-loop for block in blocks
+                        collect
+                        (cons (substring-no-properties
+                               (epub-reader-block-text block))
+                              (epub-reader-block-alignment block)))))
+          (should (equal (cdr (assoc "Centered title" alignments)) 'center))
+          (should
+           (equal (cdr (assoc "Centered paragraph" alignments)) 'center))
+          (should (equal (cdr (assoc "Right note" alignments)) 'right))
+          (should-not (cdr (assoc "Ordinary prose" alignments)))
+          (should
+           (eq (plist-get
+                (epub-reader-render-block-element (car blocks)) :align)
+               'center)))
+      (epub-reader-publication-close publication))))
+
 (defun epub-reader-render-test--signature-in-mode
     (publication section mode)
   "Return SECTION's block count and keys after rendering in MODE."

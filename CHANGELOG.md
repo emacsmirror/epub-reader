@@ -2,6 +2,14 @@
 
 本文件记录 epub-reader 的公开版本变化。版本号遵循 Semantic Versioning。
 
+## Unreleased
+
+### Added
+
+- 读取 EPUB spine 引用 stylesheet、inline style 与旧式 `align` 中的简单 `text-align` 提示，
+  并通过 TextUI 的正交 `:align` 能力显示左对齐、居中与右对齐正文。支持 `tag`、`.class`、
+  `tag.class`、`#id` selector；不把完整浏览器 CSS cascade 引入 reader。
+
 ## 0.3.1 - 2026-09-05
 
 ### Fixed

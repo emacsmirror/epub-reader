@@ -110,7 +110,7 @@
                (:constructor epub-reader-block--create))
   "One semantic block extracted from a spine document."
   key kind text document-path book-key spine-index element-id level image-file
-  image-href image-alt image-error list-marker)
+  image-href image-alt image-error list-marker alignment)
 
 (cl-defstruct (epub-reader-render-image
                (:constructor epub-reader-render-image--create))
@@ -434,6 +434,131 @@ This validates URL resolution without materializing the image member."
       " | "))
    (epub-reader-render--descendants node "tr") "\n"))
 
+(defun epub-reader-render--css-alignment (declarations)
+  "Return normalized text alignment declared by CSS DECLARATIONS."
+  (let ((case-fold-search t))
+    (when (string-match
+           "\\(?:\\`\\|;\\)[ \t\r\n]*text-align[ \t\r\n]*:[ \t\r\n]*\\(left\\|center\\|right\\|justify\\)"
+           declarations)
+      (intern (downcase (match-string 1 declarations))))))
+
+(defun epub-reader-render--parse-alignment-selector (selector alignment order)
+  "Return a simple SELECTOR rule for ALIGNMENT at source ORDER, or nil."
+  (let ((case-fold-search t)
+        (selector (string-trim selector)))
+    (when (string-match
+           "\\`\\([[:alpha:]][[:alnum:]_-]*\\)?\\(?:#\\([[:alnum:]_-]+\\)\\)?\\(\\(?:\\.[[:alnum:]_-]+\\)*\\)\\'"
+           selector)
+      (let* ((tag (match-string 1 selector))
+             (id (match-string 2 selector))
+             (class-part (match-string 3 selector))
+             (classes
+              (and (not (string-empty-p class-part))
+                   (split-string (substring class-part 1) "\\." t)))
+             (specificity (+ (if id 100 0)
+                             (* 10 (length classes))
+                             (if tag 1 0))))
+        (list :tag (and tag (downcase tag))
+              :id id :classes classes :alignment alignment
+              :specificity specificity :order order)))))
+
+(defun epub-reader-render--css-alignment-rules (css &optional order-offset)
+  "Return supported text-alignment rules parsed from CSS.
+ORDER-OFFSET preserves cascade order when several stylesheets are combined."
+  (let ((case-fold-search t)
+        (css (replace-regexp-in-string
+              "/\\*\\(?:.\\|\n\\)*?\\*/" "" css))
+        (position 0)
+        (order (or order-offset 0))
+        rules)
+    (while (string-match "\\([^{}]+\\){\\([^{}]*\\)}" css position)
+      (let ((next-position (match-end 0))
+            (selectors (match-string 1 css))
+            (declarations (match-string 2 css)))
+        (let ((alignment
+               (epub-reader-render--css-alignment declarations)))
+          (when alignment
+            (dolist (selector (split-string selectors "," t))
+              (when-let* ((rule
+                           (epub-reader-render--parse-alignment-selector
+                            selector alignment order)))
+                (push rule rules))
+              (setq order (1+ order)))))
+        (setq position next-position)))
+    (nreverse rules)))
+
+(defun epub-reader-render--node-classes (node)
+  "Return NODE's whitespace-separated class tokens."
+  (split-string
+   (or (epub-reader-render--attribute node "class") "")
+   "[ \t\r\n]+" t))
+
+(defun epub-reader-render--alignment-rule-matches-p (rule node)
+  "Return non-nil when alignment RULE matches simple element NODE."
+  (let ((tag (downcase (epub-reader-render--local-name node)))
+        (id (epub-reader-render--attribute node "id"))
+        (classes (epub-reader-render--node-classes node)))
+    (and (or (null (plist-get rule :tag))
+             (equal (plist-get rule :tag) tag))
+         (or (null (plist-get rule :id))
+             (equal (plist-get rule :id) id))
+         (cl-every (lambda (class) (member class classes))
+                   (plist-get rule :classes)))))
+
+(defun epub-reader-render--node-alignment (node rules inherited)
+  "Resolve NODE text alignment from RULES, falling back to INHERITED."
+  (let ((alignment nil)
+        (best-specificity -1)
+        (best-order -1))
+    (dolist (rule rules)
+      (let ((specificity (plist-get rule :specificity))
+            (order (plist-get rule :order)))
+        (when (and (epub-reader-render--alignment-rule-matches-p rule node)
+                   (or (> specificity best-specificity)
+                       (and (= specificity best-specificity)
+                            (> order best-order))))
+          (setq alignment (plist-get rule :alignment)
+                best-specificity specificity
+                best-order order))))
+    (let ((legacy
+           (epub-reader-render--css-alignment
+            (format "text-align:%s"
+                    (or (epub-reader-render--attribute node "align") ""))))
+          (inline
+           (epub-reader-render--css-alignment
+            (or (epub-reader-render--attribute node "style") ""))))
+      (or inline alignment legacy inherited))))
+
+(defun epub-reader-render--section-alignment-rules
+    (publication section root)
+  "Load supported publisher alignment rules linked from ROOT."
+  (let ((order 0)
+        rules)
+    (dolist (link (epub-reader-render--descendants root "link"))
+      (when (and (member "stylesheet"
+                         (split-string
+                          (downcase
+                           (or (epub-reader-render--attribute link "rel") ""))
+                          "[ \t\r\n]+" t))
+                 (epub-reader-render--attribute link "href"))
+        (condition-case nil
+            (let* ((target
+                    (epub-reader-publication-resolve-resource
+                     publication section
+                     (epub-reader-render--attribute link "href")))
+                   (file (and (not (epub-reader-link-target-external-p target))
+                              (epub-reader-link-target-file target))))
+              (when (and file (file-readable-p file))
+                (with-temp-buffer
+                  (insert-file-contents-literally file)
+                  (let ((parsed
+                         (epub-reader-render--css-alignment-rules
+                          (buffer-string) order)))
+                    (setq rules (append rules parsed)
+                          order (+ order (length parsed)))))))
+          (error nil))))
+    rules))
+
 (defun epub-reader-render-section (publication section)
   "Return semantic blocks for parsed SECTION in PUBLICATION."
   (unless (epub-reader-section-p section)
@@ -446,9 +571,13 @@ This validates URL resolution without materializing the image member."
              root (epub-reader-publication-language publication)))
            (body-language
             (epub-reader-render--language body root-language))
+           (alignment-rules
+            (epub-reader-render--section-alignment-rules
+             publication section root))
            blocks)
       (cl-labels
-          ((emit (kind node text path &key level image list-marker)
+          ((emit (kind node text path
+                       &key level image list-marker alignment)
              (let* ((id (epub-reader-render--attribute node "id"))
                     (anchor-text
                      (if (string-empty-p text)
@@ -484,9 +613,10 @@ This validates URL resolution without materializing the image member."
                                  (epub-reader-render-image-alt image))
                  :image-error (and image
                                    (epub-reader-render-image-error image))
-                 :list-marker list-marker)
+                 :list-marker list-marker
+                 :alignment alignment)
                 blocks)))
-           (emit-image (node path)
+           (emit-image (node path &optional alignment)
              (pcase-let ((`(,href ,alt ,image-error)
                            (epub-reader-render--image-data
                             publication section node)))
@@ -497,7 +627,8 @@ This validates URL resolution without materializing the image member."
                      path
                      :image
                      (epub-reader-render-image--create
-                      :href href :alt alt :error image-error))))
+                      :href href :alt alt :error image-error)
+                     :alignment alignment)))
            (node-without-id (node)
              (cons (car node)
                    (cons
@@ -510,7 +641,7 @@ This validates URL resolution without materializing the image member."
                         "id"))
                      (copy-tree (cadr node)))
                     (cddr node))))
-           (emit-inline-runs (kind node path language)
+           (emit-inline-runs (kind node path language alignment)
              (let* ((runs (epub-reader-render--inline-runs node language))
                     (has-image
                      (cl-some (lambda (run)
@@ -520,7 +651,7 @@ This validates URL resolution without materializing the image member."
                    (emit kind node
                          (epub-reader-render--normalize-inline
                           (epub-reader-render--inline node language) language)
-                         path)
+                         path :alignment alignment)
                  (when (epub-reader-render--attribute node "id")
                    (emit 'anchor node "" path))
                  (let ((text "")
@@ -534,7 +665,8 @@ This validates URL resolution without materializing the image member."
                                   text language)))
                             (unless (string-empty-p normalized)
                               (emit kind anonymous-node normalized
-                                    (format "%s/text:%d" path part))
+                                    (format "%s/text:%d" path part)
+                                    :alignment alignment)
                               (setq part (1+ part))))
                           (setq text "")))
                      (dolist (run runs)
@@ -543,10 +675,11 @@ This validates URL resolution without materializing the image member."
                          (flush-text)
                          (emit-image (aref run 1)
                                      (format "%s/image:%d"
-                                             path image-index))
+                                             path image-index)
+                                     alignment)
                          (setq image-index (1+ image-index))))
                      (flush-text))))))
-           (walk-list (node ordered-p path language)
+           (walk-list (node ordered-p path language alignment)
              (let ((number
                     (if ordered-p
                         (let ((start
@@ -563,20 +696,24 @@ This validates URL resolution without materializing the image member."
                 do (progn
                      (walk child
                            (if ordered-p (format "%d. " number) "• ")
-                           (format "%s/%d:li" path index) language)
+                           (format "%s/%d:li" path index) language
+                           alignment)
                      (setq number (1+ number))))))
-           (walk-children (node context path language)
+           (walk-children (node context path language alignment)
              (cl-loop
               for child in (epub-reader-render--children node)
               for index from 0
               do (walk child context
                        (format "%s/%d:%s" path index
                                (epub-reader-render--local-name child))
-                       language)))
-           (walk (node context path language)
+                       language alignment)))
+           (walk (node context path language inherited-alignment)
              (let ((tag (epub-reader-render--local-name node))
                    (node-language
-                    (epub-reader-render--language node language)))
+                    (epub-reader-render--language node language))
+                   (alignment
+                    (epub-reader-render--node-alignment
+                     node alignment-rules inherited-alignment)))
                (cond
                 ((string-match-p "\\`h[1-6]\\'" tag)
                  (let ((level (epub-reader-render--heading-level tag)))
@@ -584,28 +721,31 @@ This validates URL resolution without materializing the image member."
                          (epub-reader-render--normalize-inline
                           (epub-reader-render--inline node node-language)
                           node-language)
-                         path :level level)))
+                         path :level level :alignment alignment)))
                 ((equal tag "p")
                  (emit-inline-runs (or (and (symbolp context) context)
-                                       'paragraph)
-                                   node path node-language))
+                                   'paragraph)
+                                   node path node-language alignment))
                 ((equal tag "blockquote")
                  (when (epub-reader-render--attribute node "id")
                    (emit 'anchor node "" path))
-                 (walk-children node 'quote path node-language))
+                 (walk-children node 'quote path node-language alignment))
                 ((equal tag "pre")
                  (emit 'code node
                        (string-trim-right
-                        (epub-reader-render--raw-text node)) path))
+                        (epub-reader-render--raw-text node)) path
+                       :alignment alignment))
                 ((member tag '("ul" "ol"))
-                 (walk-list node (equal tag "ol") path node-language))
+                 (walk-list node (equal tag "ol") path node-language
+                            alignment))
                 ((equal tag "li")
                  (emit 'list-item node
                        (epub-reader-render--normalize-inline
                         (epub-reader-render--inline node node-language)
-                        node-language)
+                       node-language)
                        path :list-marker
-                       (if (stringp context) context "• "))
+                       (if (stringp context) context "• ")
+                       :alignment alignment)
                  (cl-loop
                   for child in (epub-reader-render--children node)
                   for index from 0
@@ -614,8 +754,9 @@ This validates URL resolution without materializing the image member."
                   do (walk child nil
                            (format "%s/%d:%s" path index
                                    (epub-reader-render--local-name child))
-                           node-language)))
-                ((member tag '("img" "image")) (emit-image node path))
+                           node-language alignment)))
+                ((member tag '("img" "image"))
+                 (emit-image node path alignment))
                 ((equal tag "figure")
                  (when (epub-reader-render--attribute node "id")
                    (emit 'anchor node "" path))
@@ -623,18 +764,20 @@ This validates URL resolution without materializing the image member."
                   for image in (epub-reader-render--descendants node "img")
                   for image-index from 0
                   do (emit-image image
-                                 (format "%s/image:%d" path image-index)))
+                                 (format "%s/image:%d" path image-index)
+                                 alignment))
                  (dolist (caption
                           (epub-reader-render--children node "figcaption"))
                    (emit 'paragraph caption
                          (epub-reader-render--normalize-inline
                           (epub-reader-render--inline caption node-language)
                           node-language)
-                         (concat path "/caption"))))
+                         (concat path "/caption")
+                         :alignment alignment)))
                 ((equal tag "table")
                  (emit 'code node
                        (epub-reader-render--table-text node node-language)
-                       path))
+                       path :alignment alignment))
                 (t
                  (when (epub-reader-render--attribute node "id")
                    (emit 'anchor node "" path))
@@ -647,9 +790,12 @@ This validates URL resolution without materializing the image member."
                      (emit-inline-runs (or (and (symbolp context) context)
                                            'paragraph)
                                        (node-without-id node) path
-                                       node-language)
-                   (walk-children node context path node-language)))))))
-        (walk-children body nil "body" body-language))
+                                       node-language alignment)
+                   (walk-children node context path node-language
+                                  alignment)))))))
+        (walk-children
+         body nil "body" body-language
+         (epub-reader-render--node-alignment body alignment-rules nil)))
     (nreverse blocks)))
 
 (defun epub-reader-render-chapter (publication spine-index)
@@ -658,10 +804,12 @@ This validates URL resolution without materializing the image member."
    publication
    (epub-reader-publication-load-section publication spine-index)))
 
-(defun epub-reader-render--text-element (value &optional cache-key)
+(defun epub-reader-render--text-element
+    (value &optional cache-key alignment)
   "Return a width-aware TextUI prose element for VALUE and CACHE-KEY."
   (append (list :type :text :value value
                 :wrap epub-reader-text-wrap-strategy)
+          (and alignment (list :align alignment))
           (and cache-key (list :cache-key cache-key))
           (list :layout '(:min-width 20 :grow 1))))
 
@@ -760,12 +908,14 @@ block's complete attributed text for TextUI's width-specific layout cache."
     ;; prose or with the reader's per-line spacing.
     ((or 'quote 'code)
      (epub-reader-render--text-element
-      text (and cache-key (list cache-key 'text))))
+      text (and cache-key (list cache-key 'text))
+      (epub-reader-block-alignment block)))
     ('list-item
      (epub-reader-render--text-element
       (concat (or (epub-reader-block-list-marker block) "• ")
               text)
-      (and cache-key (list cache-key 'list-item))))
+      (and cache-key (list cache-key 'list-item))
+      (epub-reader-block-alignment block)))
     ('image
      (let* ((rows (or image-rows epub-reader-image-rows))
             (source
@@ -783,7 +933,8 @@ block's complete attributed text for TextUI's width-specific layout cache."
                 image-alt)))
             (caption
              (epub-reader-render--text-element
-              text (and cache-key (list cache-key 'caption))))
+              text (and cache-key (list cache-key 'caption))
+              (epub-reader-block-alignment block)))
             (diagnostic
              (and (epub-reader-block-image-error block)
                   (epub-reader-render--text-element
@@ -793,7 +944,8 @@ block's complete attributed text for TextUI's width-specific layout cache."
                     'face 'epub-reader-image-error-face)
                    (and cache-key
                         (list cache-key 'diagnostic
-                              (epub-reader-block-image-error block)))))))
+                              (epub-reader-block-image-error block)))
+                   (epub-reader-block-alignment block)))))
        (cond
         ((epub-reader-block-image-file block)
          (list :type :flex :direction :column :gap 0
@@ -820,7 +972,8 @@ block's complete attributed text for TextUI's width-specific layout cache."
                 caption)))
         (t caption))))
     (_ (epub-reader-render--text-element
-        text (and cache-key (list cache-key 'text)))))))
+        text (and cache-key (list cache-key 'text))
+        (epub-reader-block-alignment block))))))
 
 (defun epub-reader-render-blocks
     (blocks &optional publication section image-rows)

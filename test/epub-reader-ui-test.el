@@ -817,6 +817,33 @@
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(ert-deftest epub-reader-ui-renders-publisher-centered-text ()
+  "Simple publisher alignment hints reach the rendered reader buffer."
+  (let ((epub-reader-enable-progress nil)
+        (epub-reader-first-paint-max-blocks epub-reader-chunk-max-blocks)
+        (epub-reader-first-paint-max-characters
+         epub-reader-chunk-max-characters)
+        buffer)
+    (setq buffer
+          (epub-reader-open (epub-reader-test-fixture "alignment.epub")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (goto-char (point-min))
+          (should (search-forward "Centered paragraph" nil t))
+          (let ((text-start (match-beginning 0)))
+            (should
+             (text-property-any
+              (line-beginning-position) text-start
+              'textui--synthetic-spacing t)))
+          (goto-char (point-min))
+          (should (search-forward "Ordinary prose" nil t))
+          (should-not
+           (text-property-any
+            (line-beginning-position) (match-beginning 0)
+            'textui--synthetic-spacing t)))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
 (ert-deftest epub-reader-ui-restore-materializes-forward-first-paint-chunk ()
   "Restore paints its target and following context before later expansion."
   (let ((directory (make-temp-file "epub-reader-restore-chunk-" t))
