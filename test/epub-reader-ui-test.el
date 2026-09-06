@@ -777,6 +777,46 @@
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(ert-deftest epub-reader-ui-incomplete-chunk-shows-continuation-cue ()
+  "A bounded chunk must not look like the end of its chapter."
+  (let ((epub-reader-enable-progress nil)
+        (epub-reader-background-idle-delay 3600)
+        (epub-reader-first-paint-max-blocks 2)
+        (epub-reader-first-paint-max-characters 4000)
+        buffer)
+    (setq buffer
+          (epub-reader-open (epub-reader-test-fixture "long-chapter.epub")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (epub-reader-ui--cancel-background-work epub-reader-ui--session)
+          (let* ((blocks (epub-reader-ui--current-blocks))
+                 (block-count (length blocks))
+                 (end (plist-get textui-state :chunk-end))
+                 (cue
+                  (text-property-any
+                   (point-min) (point-max)
+                   'epub-reader-continuation t)))
+            (should (< end block-count))
+            (should cue)
+            (should
+             (string-match-p
+              "Chapter continues"
+              (save-excursion
+                (goto-char cue)
+                (buffer-substring-no-properties
+                 (line-beginning-position) (line-end-position)))))
+            (pcase-let ((`(,start ,final-end)
+                         (epub-reader-ui--chunk-range
+                          blocks (1- block-count) 'restore)))
+              (epub-reader-ui--refresh-chunk start final-end)
+              (should (= (plist-get textui-state :chunk-end) block-count))
+              (should-not
+               (text-property-any
+                (point-min) (point-max)
+                'epub-reader-continuation t)))))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
 (ert-deftest epub-reader-ui-restore-materializes-forward-first-paint-chunk ()
   "Restore paints its target and following context before later expansion."
   (let ((directory (make-temp-file "epub-reader-restore-chunk-" t))

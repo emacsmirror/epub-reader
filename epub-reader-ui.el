@@ -1528,6 +1528,20 @@ remap does not leave image slices measured in unscaled frame rows."
          spine-index spine-index
          (epub-reader-chapter-data-locator-index chapter))))))
 
+(defun epub-reader-ui--chapter-continuation-entry (available-width)
+  "Return the keyed continuation cue for an incomplete chapter chunk."
+  (list
+   'epub-reader-continuation
+   (epub-reader-ui--centered-column
+    available-width
+    (list
+     (list :type :text
+           :value
+           (propertize
+            "↓ Chapter continues — scroll down"
+            'face 'shadow
+            'epub-reader-continuation t))))))
+
 (defun epub-reader-ui--chapter-keyed-entries (available-width)
   "Return keyed current-chapter block elements at AVAILABLE-WIDTH."
   (let* ((session (epub-reader-ui--current-session))
@@ -1559,6 +1573,12 @@ remap does not leave image slices measured in unscaled frame rows."
                  entries))
     (setf (epub-reader-session-producer-block-count session)
           (length entries))
+    ;; The current chunk is a bounded viewport, not necessarily the chapter.
+    ;; Keep that distinction visible without turning presentation chrome into
+    ;; a semantic block or charging it against the materialization budget.
+    (when (< end (length blocks))
+      (push (epub-reader-ui--chapter-continuation-entry available-width)
+            entries))
     (nreverse entries)))
 
 (defun epub-reader-ui--chapter-elements (available-width)
